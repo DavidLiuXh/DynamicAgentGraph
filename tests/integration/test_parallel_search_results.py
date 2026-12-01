@@ -392,3 +392,47 @@ async def test_live_planner_handles_variable_search_collections(
     assert result.output_complete and result.outputs == {"groups": rows}
     assert result.usage["tool_calls"] == 3
     assert not any(record["node_id"].startswith("fetch_") for record in result.node_records)
+
+
+@pytest.mark.parametrize("valid_initial", [True, False])
+async def test_planner_inherits_search_contract_only_when_initial_value_fits(tmp_path, valid_initial):
+    engine, goal, policy, worker, rows, _, release, _ = search_pipeline(
+        tmp_path, result_counts=(0, 1, 2)
+    )
+    planner = engine.models.planner
+    response = next(planner.responses)
+    state = response["graph"]["state_fields"]["places_results"]
+    for key in ("value_schema", "update_schema"):
+        schema = deepcopy(state[key])
+        schema.pop("maxItems")
+        schema["items"]["properties"]["url"].pop("minLength")
+        state[key] = schema
+    if not valid_initial:
+        state["initial"] = {"literal": [{**rows["species"][0], "url": ""}]}
+    planner.responses = iter([response])
+    for event in release.values():
+        event.set()
+
+    result = await engine.run(goal=goal, policy=policy)
+
+    assert len(planner.requests) == 1
+    if valid_initial:
+        assert result.execution_status == "COMPLETED", result.diagnostics
+        assert result.outputs == {"groups": rows}
+        saved = json.loads((Path(result.recording["path"]) / "graph.json").read_text())
+        saved_schema = saved["state_fields"]["places_results"]["value_schema"]
+        assert saved_schema["maxItems"] == 20
+        assert saved_schema["items"]["properties"]["url"]["minLength"] == 1
+    else:
+        assert result.execution_status == "FAILED" and result.usage["tool_calls"] == 0
+        error = next(
+            item
+            for diagnostic in result.diagnostics
+            for item in diagnostic.details.get("validation_errors", [])
+            if item["code"] == "TYPE_COMPATIBILITY_UNPROVEN"
+        )
+        assert error["details"]["size_bound_differences"] == [
+            {"path": "/maxItems", "source": None, "target": 20},
+            {"path": "/items/properties/url/minLength", "source": None, "target": 1},
+        ]
+        assert not worker.requests

@@ -251,6 +251,31 @@ def _numeric_bound(schema, *, lower):
     return inclusive, False
 
 
+def _size_bound_mismatches(source, target):
+    for lower, upper in (("minLength", "maxLength"), ("minItems", "maxItems")):
+        if source.get(lower, 0) < target.get(lower, 0):
+            yield lower
+        if source.get(upper, math.inf) > target.get(upper, math.inf):
+            yield upper
+
+
+def size_bound_differences(source, target, path=""):
+    """Explain length and cardinality mismatches between expanded schemas."""
+    if "enum" in source or "enum" in target:
+        return
+    for key in _size_bound_mismatches(source, target):
+        yield {"path": f"{path}/{key}", "source": source.get(key), "target": target[key]}
+    if isinstance(source.get("items"), dict) and isinstance(target.get("items"), dict):
+        yield from size_bound_differences(source["items"], target["items"], path + "/items")
+    source_properties = source.get("properties", {})
+    target_properties = target.get("properties", {})
+    for key in sorted(source_properties.keys() & target_properties.keys()):
+        token = key.replace("~", "~0").replace("/", "~1")
+        yield from size_bound_differences(
+            source_properties[key], target_properties[key], f"{path}/properties/{token}"
+        )
+
+
 def compatible_expanded(source, target):
     """Compare already validated, reference-free schemas; internal callers only."""
 
@@ -270,11 +295,8 @@ def compatible_expanded(source, target):
         for x in source_types
     ):
         return False
-    for low, high in [("minLength", "maxLength"), ("minItems", "maxItems")]:
-        if source.get(low, 0) < target.get(low, 0) or source.get(high, math.inf) > target.get(
-            high, math.inf
-        ):
-            return False
+    if next(_size_bound_mismatches(source, target), None) is not None:
+        return False
     for lower in (True, False):
         source_limit, source_exclusive = _numeric_bound(source, lower=lower)
         target_limit, target_exclusive = _numeric_bound(target, lower=lower)

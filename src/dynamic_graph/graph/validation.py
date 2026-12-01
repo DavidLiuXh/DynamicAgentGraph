@@ -3,6 +3,7 @@
 import re
 from copy import deepcopy
 from dataclasses import dataclass, field
+from itertools import islice
 
 from ..capabilities.builtins import bind_reducer
 from ..contracts import Diagnostic
@@ -14,6 +15,7 @@ from .schemas import (
     expand,
     pointer_schema,
     resolve,
+    size_bound_differences,
     validate_schema,
     validate_value,
 )
@@ -47,7 +49,7 @@ def validate_graph(spec, goal, snapshot, policy):
     nodes = {node.id: node for node in spec.nodes}
     report.writers = {name: set() for name in spec.state_fields}
 
-    def error(code, message, path="", node_id=None, severity="error"):
+    def error(code, message, path="", node_id=None, severity="error", *, details=None):
         report.diagnostics.append(
             Diagnostic(
                 code=code,
@@ -56,6 +58,7 @@ def validate_graph(spec, goal, snapshot, policy):
                 path=path,
                 node_id=node_id,
                 severity=severity,
+                details=details or {},
             )
         )
 
@@ -223,10 +226,27 @@ def validate_graph(spec, goal, snapshot, policy):
                         raise SchemaError("Unexpected input binding", code="INVALID_BINDING")
                     if isinstance(binding, LiteralBinding):
                         validate_value(target, binding.literal)
-                    elif not compatible(source_schema(binding, node.id), target):
-                        raise SchemaError(
-                            "Input assignment is not proven safe",
-                            code="TYPE_COMPATIBILITY_UNPROVEN",
+                        return
+                    source = source_schema(binding, node.id)
+                    if not compatible(source, target):
+                        source = expand(source)
+                        source_path = (
+                            "/goal/input_schema" if binding.source == "input"
+                            else f"/state_fields/{binding.field}/value_schema"
+                        ) + binding.pointer
+                        details = {
+                            "source": {"path": source_path, "type": source["type"]},
+                            "target": {
+                                "path": path + "/input_schema/properties/" + name,
+                                "type": target["type"],
+                            },
+                        }
+                        bounds = list(islice(size_bound_differences(source, target), 4))
+                        if bounds:
+                            details["size_bound_differences"] = bounds
+                        error(
+                            "TYPE_COMPATIBILITY_UNPROVEN", "Input assignment is not proven safe",
+                            path + "/input_bindings/" + name, node.id, details=details,
                         )
 
                 guard(check_input, path + "/input_bindings/" + name, node.id)
