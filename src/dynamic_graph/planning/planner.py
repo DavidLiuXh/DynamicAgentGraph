@@ -1,17 +1,74 @@
 import asyncio
 import json
 import time
+from collections import defaultdict
 from datetime import UTC, datetime
 
 from pydantic import ValidationError
 
 from ..execution.errors import RunFailure
 from ..execution.privacy import contains_sensitive, redact_sensitive
-from ..graph.schemas import canonical
+from ..graph.schemas import (
+    SchemaError,
+    SchemaSpec,
+    canonical,
+    compatible,
+    pointer_schema,
+    validate_value,
+)
+from ..graph.spec import LiteralBinding
 from ..graph.validation import validate_graph
 from ..models.client import ModelCallError, ModelRequest, expanded_output_budget
 from .prompts import planning_data, prompt_language, resources
 from .responses import PlanningResponse
+
+
+def _inherit_tool_state_contracts(graph, diagnostics, snapshot, policy):
+    """Tighten failed whole-field bindings from a single tool's registered output."""
+    sources = {
+        d.details["source"]["path"]
+        for d in diagnostics
+        if d.code == "TYPE_COMPATIBILITY_UNPROVEN" and d.severity == "error"
+    }
+    writers = defaultdict(list)
+    for node in graph.nodes:
+        for write in node.writes:
+            writers[write.field].append((node, write))
+
+    updated = {}
+    for name, state in graph.state_fields.items():
+        if f"/state_fields/{name}/value_schema" not in sources or len(writers[name]) != 1:
+            continue
+        reducer = state.reducer
+        if (
+            reducer.key != "builtin.replace@1.0.0"
+            or reducer.config
+            or not isinstance(state.initial, LiteralBinding)
+        ):
+            continue
+        node, write = writers[name][0]
+        if node.kind != "tool" or node.capability.key not in policy.allowed_tools:
+            continue
+        entry = snapshot.entries.get(node.capability.key)
+        if entry is None or entry.kind != "tool":
+            continue
+        try:
+            inherited = pointer_schema(entry.output_schema, write.output_pointer)
+            if not all(
+                compatible(inherited, schema) for schema in (state.value_schema, state.update_schema)
+            ):
+                continue
+            validate_value(inherited, state.initial.literal)
+            schema = SchemaSpec.model_validate(inherited)
+        except (SchemaError, ValidationError):
+            continue
+        if inherited == state.value_schema.document() == state.update_schema.document():
+            continue
+        updated[name] = state.model_copy(update={"value_schema": schema, "update_schema": schema})
+
+    if not updated:
+        return graph
+    return graph.model_copy(update={"state_fields": {**graph.state_fields, **updated}})
 
 
 async def plan(goal, snapshot, policy, model, config, budget, recorder, semaphore):
@@ -118,11 +175,27 @@ async def plan(goal, snapshot, policy, model, config, budget, recorder, semaphor
                         "diagnostics": [d.model_dump(mode="json") for d in parsed.diagnostics]
                     },
                 )
-            report = validate_graph(parsed.graph, goal, snapshot, policy)
+            graph = parsed.graph
+            report = validate_graph(graph, goal, snapshot, policy)
+            sensitive = contains_sensitive(graph.document(), config.sensitive_values)
+            inherited_fields = []
+            if not report.valid and not sensitive:
+                inherited = _inherit_tool_state_contracts(graph, report.diagnostics, snapshot, policy)
+                if inherited is not graph:
+                    inherited_fields = [
+                        name for name, state in inherited.state_fields.items()
+                        if state is not graph.state_fields[name]
+                    ]
+                    graph = inherited
+                    sensitive = contains_sensitive(graph.document(), config.sensitive_values)
+                    report = validate_graph(graph, goal, snapshot, policy)
+                    previous = redact_sensitive(
+                        {**payload, "graph": graph.document()}, config.sensitive_values,
+                    )
             errors = [
                 d.model_dump(mode="json") for d in report.diagnostics if d.severity == "error"
             ]
-            if contains_sensitive(parsed.graph.document(), config.sensitive_values):
+            if sensitive:
                 errors.append(
                     {
                         "code": "GRAPH_SENSITIVE_LITERAL",
@@ -134,12 +207,15 @@ async def plan(goal, snapshot, policy, model, config, budget, recorder, semaphor
                 f"planning/validation-{attempt:02d}.json",
                 {
                     "valid": not errors,
-                    "diagnostics": [d.model_dump(mode="json") for d in report.diagnostics] + errors,
+                    **({"inherited_state_contracts": inherited_fields} if inherited_fields else {}),
+                    "diagnostics": [
+                        d.model_dump(mode="json") for d in report.diagnostics if d.severity != "error"
+                    ] + errors,
                 },
             )
             recorder.event("validation_finished", attempt=attempt)
             if not errors:
-                return parsed.graph, report, attempt
+                return graph, report, attempt
             last_code = "GRAPH_VALIDATION_FAILED"
         except ValidationError as exc:
             errors = [
