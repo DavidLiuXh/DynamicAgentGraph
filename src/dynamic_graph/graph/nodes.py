@@ -1,11 +1,12 @@
 import asyncio
 import time
+from collections.abc import Callable
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from ..contracts import CallContext, EngineConfig, ExecutionPolicy, GoalSpec
+from ..contracts import CallContext, EngineConfig, ExecutionPolicy, GoalSpec, ToolDispatch
 from ..execution.errors import RunFailure, ToolCallError
 from ..execution.privacy import contains_sensitive, redact_sensitive
 from ..models.client import ModelBindings, ModelCallError, ModelRequest, expanded_output_budget
@@ -34,6 +35,8 @@ class Runtime:
     run_semaphore: asyncio.Semaphore
     records: dict[str, dict]
     artifacts: list[dict]
+    tool_approval: Callable | None = None
+    approval_request: dict | None = None
 
 
 WORKER_SYSTEM = (
@@ -59,7 +62,7 @@ def build_node(node, runtime):
         if runtime is None:
             raise RuntimeError("Offline-compiled graph has no execution context")
         ctx = runtime
-        if node.id in state.get("__committed_nodes", {}):
+        if ctx.approval_request is not None or node.id in state.get("__committed_nodes", {}):
             return {}
         record = ctx.records[node.id]
         record["started_after_seconds"] = time.monotonic() - ctx.budget.started
@@ -88,10 +91,6 @@ def build_node(node, runtime):
                     raise RunFailure("NODE_ATTEMPTS_EXHAUSTED", "No node attempts remain", node_id=node.id)
                 for attempt in range(first_attempt, ctx.policy.max_node_attempts + 1):
                     ctx.budget.check()
-                    record.update(
-                        {"attempts": attempt, "status": "running", "commit_state": "uncommitted"}
-                    )
-                    ctx.recorder.event("node_started", node_id=node.id, attempt=attempt)
                     try:
                         wait_started = time.monotonic()
                         async with AsyncExitStack() as stack:
@@ -102,6 +101,38 @@ def build_node(node, runtime):
                                 )
                             await stack.enter_async_context(ctx.run_semaphore)
                             await stack.enter_async_context(ctx.engine_semaphore)
+                            if ctx.approval_request is not None:
+                                return {}
+                            ctx.budget.check()
+                            call_inputs = projected
+                            bound_dispatch = False
+                            if ctx.tool_approval is not None and entry is not None:
+                                decision = ctx.tool_approval(
+                                    run_id=ctx.recorder.run_id,
+                                    node_id=node.id,
+                                    attempt=attempt,
+                                    tool=node.capability.key,
+                                    read_only=entry.read_only,
+                                    inputs=deepcopy(projected),
+                                )
+                                if isinstance(decision, dict):
+                                    ctx.approval_request = redact_sensitive(decision, ctx.config.sensitive_values)
+                                    record["status"] = "awaiting_approval"
+                                    # Ensure a values update even when every peer has no output.
+                                    return {"__committed_nodes": {}}
+                                if isinstance(decision, ToolDispatch):
+                                    validate_value(node.input_schema, decision.inputs)
+                                    call_inputs = decision.inputs
+                                    bound_dispatch = True
+                                elif decision is not None:
+                                    raise RunFailure(
+                                        "APPROVAL_GATE_INVALID", "Invalid tool approval response",
+                                        node_id=node.id,
+                                    )
+                            record.update(
+                                {"attempts": attempt, "status": "running", "commit_state": "uncommitted"}
+                            )
+                            ctx.recorder.event("node_started", node_id=node.id, attempt=attempt)
                             acquired = time.monotonic()
                             waited = acquired - wait_started
                             record["resource_wait_seconds"] = (
@@ -151,8 +182,9 @@ def build_node(node, runtime):
                                     attempt=attempt,
                                     deadline=deadline,
                                     cancellation_token=ctx.budget.token,
+                                    bound_dispatch=bound_dispatch,
                                 )
-                                output = await entry.handler(deepcopy(projected), call_context)
+                                output = await entry.handler(deepcopy(call_inputs), call_context)
                         try:
                             validate_value(node.output_schema, output)
                         except (SchemaError, ValueError, TypeError) as exc:
