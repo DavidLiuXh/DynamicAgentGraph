@@ -4,7 +4,14 @@ __version__ = "0.1.0"
 
 from .api import DynamicGraphEngine
 from .capabilities.registry import EvaluatorDefinition, ReducerDefinition, ToolDefinition
-from .contracts import CancellationToken, EngineConfig, ExecutionPolicy, GoalSpec, RunResult
+from .contracts import (
+    CancellationToken,
+    EngineConfig,
+    ExecutionPolicy,
+    GoalSpec,
+    RunResult,
+    ToolDispatch,
+)
 from .graph.spec import GraphSpec
 from .models.client import (
     FakeModelClient,
@@ -30,4 +37,5 @@ __all__ = [
     "ReducerDefinition",
     "RunResult",
     "ToolDefinition",
+    "ToolDispatch",
 ]

@@ -155,12 +155,20 @@ class CancellationToken:
 
 
 @dataclass(frozen=True)
+class ToolDispatch:
+    """Allow a tool call with canonicalized inputs satisfying its input schema."""
+
+    inputs: dict[str, JsonValue]
+
+
+@dataclass(frozen=True)
 class CallContext:
     run_id: str
     node_id: str
     attempt: int
     deadline: float
     cancellation_token: CancellationToken
+    bound_dispatch: bool = False
 
 
 class Diagnostic(ContractModel):
@@ -189,7 +197,7 @@ class RunResult(ContractModel):
     run_id: str
     request_id: str | None = None
     parent_run_id: str | None = None
-    execution_status: Literal["COMPLETED", "FAILED", "CANCELLED"] = "FAILED"
+    execution_status: Literal["COMPLETED", "FAILED", "CANCELLED", "AWAITING_APPROVAL"] = "FAILED"
     phase: str = "reception"
     outputs: dict[str, JsonValue] = Field(default_factory=dict)
     output_complete: bool = False
@@ -197,6 +205,7 @@ class RunResult(ContractModel):
     diagnostics: list[Diagnostic] = Field(default_factory=list)
     node_records: list[dict[str, JsonValue]] = Field(default_factory=list)
     usage: dict[str, JsonValue] = Field(default_factory=dict)
+    approval_requests: list[dict[str, JsonValue]] = Field(default_factory=list)
     graph_ref: str | None = None
     graph_hash: str | None = None
     recording: dict[str, JsonValue] = Field(default_factory=dict)

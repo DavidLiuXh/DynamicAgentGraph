@@ -67,37 +67,38 @@ class DynamicGraphEngine:
             None,
         )
 
-    async def run(self, *, goal, policy=None, cancellation_token=None, on_run_started=None):
+    async def run(self, *, goal, policy=None, cancellation_token=None, on_run_started=None,
+                  tool_approval=None):
         return await self._run(goal=goal, policy=policy, cancellation_token=cancellation_token,
-                               on_run_started=on_run_started)
+                               on_run_started=on_run_started, tool_approval=tool_approval)
 
     async def run_graph(self, *, goal, graph_spec, policy=None, cancellation_token=None,
-                        on_run_started=None):
+                        on_run_started=None, tool_approval=None):
         """Validate and execute a caller-supplied graph without invoking the planner."""
         from .graph.spec import GraphSpec
 
         graph_spec = GraphSpec.model_validate(graph_spec.document())
         return await self._run(
             goal=goal, policy=policy, cancellation_token=cancellation_token, graph_spec=graph_spec,
-            on_run_started=on_run_started,
+            on_run_started=on_run_started, tool_approval=tool_approval,
         )
 
     async def _run(self, *, goal, policy=None, cancellation_token=None, graph_spec=None,
-                   on_run_started=None):
+                   on_run_started=None, tool_approval=None):
         with ExitStack() as resources:
             run = _Run(self, goal, policy, cancellation_token, resources=resources,
-                       on_run_started=on_run_started)
+                       on_run_started=on_run_started, tool_approval=tool_approval)
             return await run.run(graph_spec)
 
-    async def resume(self, *, run_id, policy, cancellation_token=None):
+    async def resume(self, *, run_id, policy, cancellation_token=None, tool_approval=None):
         """Continue an interrupted checkpoint using the original run ID and current policy."""
         try:
-            return await self._resume(run_id, policy, cancellation_token)
+            return await self._resume(run_id, policy, cancellation_token, tool_approval)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise RunFailure("RESUME_UNAVAILABLE", "Checkpoint could not be restored",
                              phase="reception") from exc
 
-    async def _resume(self, run_id, policy, cancellation_token):
+    async def _resume(self, run_id, policy, cancellation_token, tool_approval):
         from .graph.spec import GraphSpec
 
         if not re.fullmatch(r"[0-9a-f]{32}", run_id):
@@ -111,6 +112,11 @@ class DynamicGraphEngine:
                 raise RunFailure("CHECKPOINT_RESTRICTED", "Checkpoint contains restricted data", phase="reception")
             if checkpoint.get("terminal") is not None:
                 return RunResult.model_validate(checkpoint["terminal"])
+            if checkpoint.get("requires_tool_approval") and tool_approval is None:
+                raise RunFailure(
+                    "APPROVAL_GATE_REQUIRED", "Resume requires a tool approval callback",
+                    phase="reception",
+                )
             outstanding = sorted(checkpoint["side_effects"])
             if outstanding:
                 raise RunFailure(
@@ -128,7 +134,7 @@ class DynamicGraphEngine:
                 raise RunFailure("BUDGET_UNENFORCEABLE", "Strict token or cost limit is unsupported",
                                  phase="reception")
             run = _Run(self, GoalSpec.model_validate(checkpoint["goal"]), saved_policy,
-                       cancellation_token, checkpoint=checkpoint)
+                       cancellation_token, checkpoint=checkpoint, tool_approval=tool_approval)
             if run.snapshot.snapshot_hash != checkpoint["snapshot_hash"]:
                 raise RunFailure("RESUME_CAPABILITIES_CHANGED", "Registered capability contract changed",
                                  phase="reception")
@@ -140,7 +146,7 @@ class _Run:
     """Own one run's lifecycle and committed state; scheduling stays in LangGraph."""
 
     def __init__(self, engine, goal, policy, cancellation_token, *, resources=None,
-                 on_run_started=None, checkpoint=None):
+                 on_run_started=None, checkpoint=None, tool_approval=None):
         # Revalidate at the boundary and freeze copies, including nested caller data.
         self.goal = GoalSpec.model_validate(
             goal.model_dump(mode="json", by_alias=True, exclude_none=True)
@@ -185,6 +191,8 @@ class _Run:
         self.artifacts = []
         self.engine_semaphore = engine._semaphore
         self.on_run_started = on_run_started
+        self.tool_approval = tool_approval
+        self.runtime = None
         self.resources = resources
         self.restoring = checkpoint is not None
         self.checkpoint = Checkpoint(self.recorder, checkpoint) if self.restoring else None
@@ -220,6 +228,11 @@ class _Run:
 
     async def _prepare_graph(self, graph_spec):
         """Record, validate and compile the plan before any business node runs."""
+        if self.tool_approval is not None and not (self.restoring or self.on_run_started is not None):
+            raise RunFailure(
+                "APPROVAL_CHECKPOINT_REQUIRED", "Tool approval requires durable execution recovery",
+                phase="reception",
+            )
         if self.restoring:
             self.recorder.event("run_resumed")
         else:
@@ -303,7 +316,7 @@ class _Run:
             self.artifacts.extend(self.checkpoint.document["artifacts"])
             for node_id, attempts in self.checkpoint.document["attempts"].items():
                 self.records[node_id]["attempts"] = attempts
-        runtime = Runtime(
+        self.runtime = Runtime(
             goal=self.goal,
             policy=self.policy,
             config=self.config,
@@ -318,11 +331,12 @@ class _Run:
             ),
             records=self.records,
             artifacts=self.artifacts,
+            tool_approval=self.tool_approval,
         )
         self.result.phase = "compilation"
         self.recorder.phase(self.result.phase)
         try:
-            compiled = compile_graph(self.spec, self.goal, self.snapshot, self.report, runtime)
+            compiled = compile_graph(self.spec, self.goal, self.snapshot, self.report, self.runtime)
         except RunFailure:
             raise
         except Exception as exc:
@@ -351,10 +365,13 @@ class _Run:
                 "version": 1, "run_id": self.result.run_id, "goal": self.goal.model_dump(mode="json"),
                 "graph": self.spec.document(), "snapshot_hash": self.snapshot.snapshot_hash,
                 "policy": self.policy.model_dump(mode="json"), "attempts": {}, "side_effects": {},
+                "requires_tool_approval": self.tool_approval is not None,
             })
             self._commit_checkpoint()
             self.on_run_started(self.result.run_id)
         if self.checkpoint is not None:
+            if self.tool_approval is not None and not self.checkpoint.document.get("requires_tool_approval"):
+                self.checkpoint.save(requires_tool_approval=True)
             self.budget.before_dispatch = self._before_dispatch
         # Do not enable LangGraph's eager semaphore gate: cancellation leaks queued
         # coroutine objects in 1.2.11. Adapter semaphores cap actual active handlers.
@@ -385,6 +402,12 @@ class _Run:
                     self._commit_checkpoint()
                 for node_id in newly_committed:
                     self.recorder.event("state_committed", node_id=node_id)
+                if self.runtime.approval_request is not None:
+                    break
+        if self.runtime.approval_request is not None:
+            self.result.execution_status = "AWAITING_APPROVAL"
+            self.result.approval_requests = [self.runtime.approval_request]
+            return
         self.result.execution_status = "COMPLETED"
         self.result.phase = "output"
 
@@ -458,7 +481,8 @@ class _Run:
                 clock.cancel()
                 await asyncio.gather(clock, return_exceptions=True)
             await asyncio.gather(cancellation, return_exceptions=True)
-        self._collect_outputs()
+        if self.result.execution_status != "AWAITING_APPROVAL":
+            self._collect_outputs()
         self._finish()
         if direct_cancel:
             raise asyncio.CancelledError
@@ -496,8 +520,9 @@ class _Run:
 
     def _finish(self):
         """Finalize public records and persist a terminal outcome, even after failure."""
+        paused = self.result.execution_status == "AWAITING_APPROVAL"
         for record in self.records.values():
-            if record["status"] == "pending":
+            if record["status"] == "pending" and not paused:
                 record.update({"status": "skipped", "reason": "run_terminated_before_start"})
         self.result.node_records = list(self.records.values())
         self.result.artifacts = self.artifacts
@@ -512,16 +537,16 @@ class _Run:
             self.recorder.manifest.update(
                 {
                     "phase": self.result.phase,
-                    "terminal": True,
+                    "terminal": not paused,
                     "execution_status": self.result.execution_status,
                 }
             )
-            self.recorder.event("run_finished")
+            self.recorder.event("run_awaiting_approval" if paused else "run_finished")
             # The public result has already been redacted; save those exact values.
             self.recorder.write("result.json", self.result.model_dump(mode="json"), exact=True)
             self.recorder.write("manifest.json", self.recorder.manifest)
             if self.checkpoint is not None:
-                if self.result.execution_status == "CANCELLED":
+                if paused or self.result.execution_status == "CANCELLED":
                     self.checkpoint.save(budget=self.budget.checkpoint())
                 else:
                     self.checkpoint.save(terminal=self.result.model_dump(mode="json"))

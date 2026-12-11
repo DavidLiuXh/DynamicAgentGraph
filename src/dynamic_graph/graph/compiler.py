@@ -34,6 +34,8 @@ def compile_graph(spec, goal, snapshot, report, runtime=None):
         )
 
     async def finalize(state):
+        if runtime is not None and runtime.approval_request is not None:
+            return {}
         values = unwrap(state)
         outputs = {
             name: binding_value(binding, goal.inputs, values)
