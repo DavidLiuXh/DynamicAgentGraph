@@ -12,6 +12,32 @@ from ..graph.schemas import canonical, strict_loads
 from .client import ModelCallError, ModelRequest, ModelResponse
 
 
+def _reported_usage(normalized, provider):
+    normalized = normalized or {}
+    provider = provider or {}
+    usage = {
+        "input_tokens": normalized.get("input_tokens", provider.get("prompt_tokens")),
+        "output_tokens": normalized.get("output_tokens", provider.get("completion_tokens")),
+    }
+    cache_hit = provider.get("prompt_cache_hit_tokens")
+    if cache_hit is None:
+        cache_hit = (provider.get("prompt_tokens_details") or {}).get("cached_tokens")
+    if cache_hit is None:
+        cache_hit = (normalized.get("input_token_details") or {}).get("cache_read")
+    cache_miss = provider.get("prompt_cache_miss_tokens")
+    reasoning = (provider.get("completion_tokens_details") or {}).get("reasoning_tokens")
+    if reasoning is None:
+        reasoning = (normalized.get("output_token_details") or {}).get("reasoning")
+    for key, value in (
+        ("input_cache_hit_tokens", cache_hit),
+        ("input_cache_miss_tokens", cache_miss),
+        ("reasoning_tokens", reasoning),
+    ):
+        if type(value) is int and value >= 0:
+            usage[key] = value
+    return usage
+
+
 class LangChainModelClient:
     def __init__(
         self,
@@ -183,10 +209,7 @@ class LangChainModelClient:
         raw = response.get("raw")
         metadata = getattr(raw, "response_metadata", {}) or {}
         additional = getattr(raw, "additional_kwargs", {}) or {}
-        known_usage = getattr(raw, "usage_metadata", None)
-        usage = {"input_tokens": None, "output_tokens": None}
-        if known_usage:
-            usage.update({key: known_usage.get(key) for key in usage})
+        usage = _reported_usage(getattr(raw, "usage_metadata", None), metadata.get("token_usage"))
         headers = metadata.get("headers", {}) or {}
         raw_id = getattr(raw, "id", None)
         request_id = (

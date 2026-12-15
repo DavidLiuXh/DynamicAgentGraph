@@ -322,3 +322,45 @@ async def test_large_page_prefix_leaves_provider_errors_to_existing_policy():
         await adapter.generate(replace(REQUEST, input_data=data))
     assert caught.value.code == "MODEL_STRUCTURED_OUTPUT_UNSUPPORTED"
     assert provider.calls == 1
+
+
+async def test_provider_cache_and_reasoning_metadata_preserve_zero_and_prefer_raw_counts():
+    data = response()
+    data["raw"].response_metadata["token_usage"] = {
+        "prompt_tokens": 70,
+        "completion_tokens": 20,
+        "prompt_cache_hit_tokens": 0,
+        "prompt_cache_miss_tokens": 70,
+        "completion_tokens_details": {"reasoning_tokens": 9},
+    }
+    data["raw"].usage_metadata = {
+        "input_tokens": 70,
+        "output_tokens": 20,
+        "input_token_details": {"cache_read": 26},
+        "output_token_details": {"reasoning": 2},
+    }
+    result = await LangChainModelClient(chat_model=FakeProvider(data)).generate(REQUEST)
+    assert result.usage == {
+        "input_tokens": 70,
+        "output_tokens": 20,
+        "input_cache_hit_tokens": 0,
+        "input_cache_miss_tokens": 70,
+        "reasoning_tokens": 9,
+    }
+
+
+async def test_normalized_cache_and_reasoning_without_inventing_unknown_misses():
+    data = response()
+    data["raw"].usage_metadata = {
+        "input_tokens": 70,
+        "output_tokens": 20,
+        "input_token_details": {"cache_read": 26},
+        "output_token_details": {"reasoning": 2},
+    }
+    result = await LangChainModelClient(chat_model=FakeProvider(data)).generate(REQUEST)
+    assert result.usage == {
+        "input_tokens": 70,
+        "output_tokens": 20,
+        "input_cache_hit_tokens": 26,
+        "reasoning_tokens": 2,
+    }
