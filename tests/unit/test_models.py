@@ -253,3 +253,114 @@ async def test_transport_allows_recovery_without_increasing_initial_request():
     assert provider.configuration["max_tokens"] == 32768
     await client.generate(REQUEST)
     assert provider.configuration["max_tokens"] == 16384
+
+
+@pytest.mark.parametrize("configured,model,mode,endpoint,variant,expected", [
+    (True, "deepseek-flash", "json_mode", "https://api.deepseek.com", "whole", True),
+    (True, "deepseek-flash", "json_mode", "https://api.deepseek.com/v1", "whole", True),
+    (False, "deepseek-flash", "json_mode", "https://api.deepseek.com", "whole", False),
+    (True, "other", "json_mode", "https://api.deepseek.com", "whole", False),
+    (True, "deepseek-flash", "function_calling", "https://api.deepseek.com", "whole", False),
+    (True, "deepseek-flash", "json_mode", "https://proxy.invalid", "whole", False),
+    (True, "deepseek-flash", "json_mode", "https://api.deepseek.com", "planner", False),
+    (True, "deepseek-flash", "json_mode", "https://api.deepseek.com", "small", False),
+    (True, "deepseek-flash", "json_mode", "https://api.deepseek.com", "extra", False),
+    (True, "deepseek-flash", "json_mode", "https://api.deepseek.com", "missing", False),
+])
+async def test_large_page_prefix_is_narrow_preserves_worker_inputs_and_never_retries(
+    configured, model, mode, endpoint, variant, expected,
+):
+    import json
+    from dataclasses import replace
+
+    class CapturingProvider(FakeProvider):
+        async def ainvoke(self, messages, **kwargs):
+            self.messages = messages
+            return await super().ainvoke(messages, **kwargs)
+
+    data = {"pages": [
+        {"url": "https://example.invalid/primary", "content": "原文包含冲突与引语。\n" * 800,
+         "truncated": True},
+        {"url": "https://example.invalid/secondary", "content": "相反证据。\n", "truncated": False},
+    ]}
+    if variant == "small":
+        data["pages"][0]["content"] = "简短引语"
+    elif variant == "extra":
+        data["query"] = "额外任务约束，保持旧顺序"
+    elif variant == "missing":
+        del data["pages"][1]["content"]
+    req = replace(REQUEST, input_data=data, role="planner" if variant=="planner" else "worker")
+    provider = CapturingProvider(response())
+    provider.api_base = endpoint
+    adapter = LangChainModelClient(chat_model=provider, mode=mode, allow_json_mode=True,
+                                   model=model, cache_research_page_prefix=configured)
+    baseline = LangChainModelClient(chat_model=provider, mode=mode, allow_json_mode=True, model=model)
+    await adapter.generate(req)
+    initial = provider.messages[1].content
+    await adapter.generate(replace(req, task_instruction="task - fix output validation"))
+    retry = provider.messages[1].content
+    assert provider.calls == 2  # Two calls explicitly requested; none added by the adapter.
+    assert json.loads(initial) == {"task_instruction": "task", "input_data": data}
+    assert json.loads(retry) == {"task_instruction": "task - fix output validation", "input_data": data}
+    if expected:
+        prefix = initial.rsplit(', "task_instruction":', 1)[0]
+        assert initial.startswith('{"input_data":')
+        assert retry.startswith(prefix) and len(prefix.encode()) > 8192
+    else:
+        assert initial == baseline._render_user_content(req)
+
+
+async def test_large_page_prefix_leaves_provider_errors_to_existing_policy():
+    from dataclasses import replace
+
+    provider = FakeProvider(exception=ProviderError(400))
+    provider.api_base = "https://api.deepseek.com"
+    data = {"pages": [{"content": "source " * 1500}]}
+    adapter = LangChainModelClient(chat_model=provider, mode="json_mode", allow_json_mode=True,
+                                   cache_research_page_prefix=True)
+    with pytest.raises(ModelCallError) as caught:
+        await adapter.generate(replace(REQUEST, input_data=data))
+    assert caught.value.code == "MODEL_STRUCTURED_OUTPUT_UNSUPPORTED"
+    assert provider.calls == 1
+
+
+async def test_provider_cache_and_reasoning_metadata_preserve_zero_and_prefer_raw_counts():
+    data = response()
+    data["raw"].response_metadata["token_usage"] = {
+        "prompt_tokens": 70,
+        "completion_tokens": 20,
+        "prompt_cache_hit_tokens": 0,
+        "prompt_cache_miss_tokens": 70,
+        "completion_tokens_details": {"reasoning_tokens": 9},
+    }
+    data["raw"].usage_metadata = {
+        "input_tokens": 70,
+        "output_tokens": 20,
+        "input_token_details": {"cache_read": 26},
+        "output_token_details": {"reasoning": 2},
+    }
+    result = await LangChainModelClient(chat_model=FakeProvider(data)).generate(REQUEST)
+    assert result.usage == {
+        "input_tokens": 70,
+        "output_tokens": 20,
+        "input_cache_hit_tokens": 0,
+        "input_cache_miss_tokens": 70,
+        "reasoning_tokens": 9,
+    }
+
+
+async def test_normalized_cache_and_reasoning_without_inventing_unknown_misses():
+    data = response()
+    data["raw"].usage_metadata = {
+        "input_tokens": 70,
+        "output_tokens": 20,
+        "input_token_details": {"cache_read": 26},
+        "output_token_details": {"reasoning": 2},
+    }
+    result = await LangChainModelClient(chat_model=FakeProvider(data)).generate(REQUEST)
+    assert result.usage == {
+        "input_tokens": 70,
+        "output_tokens": 20,
+        "input_cache_hit_tokens": 26,
+        "reasoning_tokens": 2,
+    }

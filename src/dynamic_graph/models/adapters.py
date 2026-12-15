@@ -12,6 +12,32 @@ from ..graph.schemas import canonical, strict_loads
 from .client import ModelCallError, ModelRequest, ModelResponse
 
 
+def _reported_usage(normalized, provider):
+    normalized = normalized or {}
+    provider = provider or {}
+    usage = {
+        "input_tokens": normalized.get("input_tokens", provider.get("prompt_tokens")),
+        "output_tokens": normalized.get("output_tokens", provider.get("completion_tokens")),
+    }
+    cache_hit = provider.get("prompt_cache_hit_tokens")
+    if cache_hit is None:
+        cache_hit = (provider.get("prompt_tokens_details") or {}).get("cached_tokens")
+    if cache_hit is None:
+        cache_hit = (normalized.get("input_token_details") or {}).get("cache_read")
+    cache_miss = provider.get("prompt_cache_miss_tokens")
+    reasoning = (provider.get("completion_tokens_details") or {}).get("reasoning_tokens")
+    if reasoning is None:
+        reasoning = (normalized.get("output_token_details") or {}).get("reasoning")
+    for key, value in (
+        ("input_cache_hit_tokens", cache_hit),
+        ("input_cache_miss_tokens", cache_miss),
+        ("reasoning_tokens", reasoning),
+    ):
+        if type(value) is int and value >= 0:
+            usage[key] = value
+    return usage
+
+
 class LangChainModelClient:
     def __init__(
         self,
@@ -24,6 +50,7 @@ class LangChainModelClient:
         chat_model=None,
         max_output_tokens=32768,
         enforce_output_budget=True,
+        cache_research_page_prefix=False,
     ):
         if mode not in {"function_calling", "json_schema", "json_mode"}:
             raise ValueError("Unsupported structured output mode")
@@ -50,6 +77,13 @@ class LangChainModelClient:
         elif getattr(chat_model, "max_retries", 0) != 0:
             raise ValueError("Provider retries must be disabled")
         self._chat = chat_model
+        self._cache_research_page_prefix = (
+            cache_research_page_prefix and mode == "json_mode" and model == "deepseek-flash"
+            and getattr(chat_model, "api_base", None) in (
+                "https://api.deepseek.com", "https://api.deepseek.com/",
+                "https://api.deepseek.com/v1", "https://api.deepseek.com/v1/",
+            )
+        )
 
     @property
     def metadata(self):
@@ -59,7 +93,31 @@ class LangChainModelClient:
             "adapter_version": "1.1",
             "max_output_tokens": self.max_output_tokens if self.enforce_output_budget else None,
             "output_budget_enforced": self.enforce_output_budget,
+            **({"cache_research_page_prefix": True} if self._cache_research_page_prefix else {}),
         }
+
+    def _render_user_content(self, request: ModelRequest) -> str:
+        data = request.input_data
+        payload = {"task_instruction": request.task_instruction, "input_data": data}
+        if (
+            self._cache_research_page_prefix and request.role == "worker"
+            and isinstance(data, dict) and data.keys() == {"pages"}
+        ):
+            pages = data["pages"]
+            if (
+                isinstance(pages, list) and pages
+                and all(
+                    isinstance(page, dict) and isinstance(page.get("content"), str)
+                    for page in pages
+                )
+                and sum(len(page["content"].encode("utf-8")) for page in pages) >= 8192
+            ):
+                # Same structured evidence and task instruction, different key order.
+                # Retries can reuse an exact document prefix despite changed feedback.
+                payload = {"input_data": data, "task_instruction": request.task_instruction}
+        return json.dumps(
+            payload, ensure_ascii=False, allow_nan=False,
+        )
 
     async def generate(self, request: ModelRequest) -> ModelResponse:
         from langchain_core.messages import HumanMessage, SystemMessage
@@ -84,16 +142,7 @@ class LangChainModelClient:
         }
         messages = [
             SystemMessage(request.system_instruction),
-            HumanMessage(
-                json.dumps(
-                    {
-                        "task_instruction": request.task_instruction,
-                        "input_data": request.input_data,
-                    },
-                    ensure_ascii=False,
-                    allow_nan=False,
-                )
-            ),
+            HumanMessage(self._render_user_content(request)),
         ]
         if self.mode == "json_mode":
             messages.append(HumanMessage("Return JSON matching this schema: " + json.dumps(schema)))
@@ -160,10 +209,7 @@ class LangChainModelClient:
         raw = response.get("raw")
         metadata = getattr(raw, "response_metadata", {}) or {}
         additional = getattr(raw, "additional_kwargs", {}) or {}
-        known_usage = getattr(raw, "usage_metadata", None)
-        usage = {"input_tokens": None, "output_tokens": None}
-        if known_usage:
-            usage.update({key: known_usage.get(key) for key in usage})
+        usage = _reported_usage(getattr(raw, "usage_metadata", None), metadata.get("token_usage"))
         headers = metadata.get("headers", {}) or {}
         raw_id = getattr(raw, "id", None)
         request_id = (

@@ -15,6 +15,9 @@ class ModelRequest:
     output_schema: dict
     max_output_tokens: int = 16384
     timeout_seconds: float = 60.0
+    direct_delivery: bool = False
+    node_attempt: int = 1
+    node_can_retry: bool = False
 
 
 @dataclass(frozen=True)

@@ -168,6 +168,12 @@ def build_node(node, runtime):
                                             output_schema=node.output_schema.document(),
                                             max_output_tokens=output_budget,
                                             timeout_seconds=deadline - time.monotonic(),
+                                            direct_delivery=ctx.report.direct_delivery_node == node.id,
+                                            node_attempt=attempt,
+                                            node_can_retry=(
+                                                attempt < ctx.policy.max_node_attempts
+                                                and ctx.budget.model_calls < ctx.policy.max_model_calls
+                                            ),
                                         )
                                     )
                                 except ModelCallError as exc:
