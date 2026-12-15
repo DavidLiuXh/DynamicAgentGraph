@@ -152,3 +152,22 @@ def test_graph_limits(reference, setup_run, limit, value):
         GraphSpec.model_validate(reference), goal, engine._registry.snapshot(policy), policy
     )
     assert not report.valid
+
+
+@pytest.mark.parametrize("rename", [False, True])
+def test_direct_delivery_requires_matching_output_keys(reference, setup_run, rename):
+    engine, goal, policy, _ = setup_run([])
+    del reference["outputs"]["findings"]
+    del goal.output_schema.properties["findings"]
+    goal.output_schema.required.remove("findings")
+    if rename:
+        # The public output still has the same type, but the raw model payload
+        # cannot be delivered directly when the output key differs.
+        reference["outputs"]["renamed"] = reference["outputs"].pop("report")
+        goal.output_schema.properties["renamed"] = goal.output_schema.properties.pop("report")
+        goal.output_schema.required = ["renamed"]
+    report = validate_graph(
+        GraphSpec.model_validate(reference), goal, engine._registry.snapshot(policy), policy
+    )
+    assert report.valid
+    assert report.direct_delivery_node == (None if rename else "compose")

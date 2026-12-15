@@ -30,6 +30,7 @@ class ValidationReport:
     writers: dict = field(default_factory=dict)
     reducers: dict = field(default_factory=dict)
     initial_values: dict = field(default_factory=dict)
+    direct_delivery_node: str | None = None
 
     @property
     def valid(self):
@@ -303,5 +304,22 @@ def validate_graph(spec, goal, snapshot, policy):
         guard(check_output, "/outputs/" + key)
     if report.valid and len(canonical(report.initial_values)) > policy.max_state_bytes:
         error("PLAN_LIMIT_EXCEEDED", "Initial state exceeds byte limit")
+    if report.valid and spec.outputs:
+        delivery_writers = set()
+        for name, binding in spec.outputs.items():
+            writers = report.writers.get(binding.field, ())
+            if binding.source != "state" or binding.pointer or len(writers) != 1:
+                break
+            owner = nodes[next(iter(writers))]
+            token = name.replace("~", "~0").replace("/", "~1")
+            if owner.kind != "llm" or not any(
+                write.field == binding.field and write.output_pointer == f"/{token}"
+                for write in owner.writes
+            ):
+                break
+            delivery_writers.add(owner.id)
+        else:
+            if len(delivery_writers) == 1:
+                report.direct_delivery_node = delivery_writers.pop()
     report.diagnostics.sort(key=lambda d: (d.path, d.code, d.node_id or ""))
     return report
