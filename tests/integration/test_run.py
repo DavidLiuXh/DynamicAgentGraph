@@ -362,3 +362,43 @@ async def test_planner_expansion_respects_existing_bounds(setup_run, reference, 
     assert result.diagnostics[-1].code == (
         "CALL_BUDGET_EXHAUSTED" if limit == "model_calls" else "MODEL_RESPONSE_TRUNCATED"
     )
+
+
+@pytest.mark.parametrize("rounds", [1, 3])
+async def test_planning_transport_timeout_preserves_final_type(setup_run, rounds):
+    error = "provider internals must not be exposed"
+    engine, goal, policy, model = setup_run([
+        ModelCallError("MODEL_TIMEOUT", error, retryable=True, details={"provider": error})
+        for _ in range(rounds)
+    ])
+    policy.max_planning_rounds = rounds
+    result = await engine.run(goal=goal, policy=policy)
+    diagnostic = result.diagnostics[-1]
+    assert result.execution_status == "FAILED" and result.phase == "planning"
+    assert diagnostic.code == "MODEL_TIMEOUT"
+    assert diagnostic.details == {"planning_attempts": rounds}
+    assert error not in result.model_dump_json()
+    assert len(model.requests) == rounds and result.usage["tool_calls"] == 0
+    folder = Path(result.recording["path"]) / "planning"
+    for attempt in range(1, rounds + 1):
+        assert json.loads((folder / f"response-{attempt:02d}.json").read_text())["error_code"] == "MODEL_TIMEOUT"
+
+
+@pytest.mark.parametrize("later_valid", [False, True])
+async def test_nonterminal_planning_timeout_can_still_retry(setup_run, reference, later_valid):
+    bad = json.loads(json.dumps(reference))
+    bad["nodes"][2]["depends_on"] = []
+    engine, goal, policy, model = setup_run([
+        ModelCallError("MODEL_TIMEOUT", "temporary", retryable=True),
+        envelope(reference if later_valid else bad),
+        {"report": "fixed"},
+    ])
+    policy.max_planning_rounds = 2
+    result = await engine.run(goal=goal, policy=policy)
+    assert len([request for request in model.requests if request.role == "planner"]) == 2
+    if later_valid:
+        assert result.execution_status == "COMPLETED"
+    else:
+        assert result.execution_status == "FAILED"
+        assert result.diagnostics[-1].code == "GRAPH_VALIDATION_FAILED"
+        assert result.usage["tool_calls"] == 0

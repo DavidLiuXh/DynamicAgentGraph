@@ -265,6 +265,11 @@ async def plan(goal, snapshot, policy, model, config, budget, recorder, semaphor
                 budget_expanded = True
             elif not exc.retryable:
                 raise RunFailure(exc.code, str(exc), phase="planning", details=exc.details) from exc
+            if exc.code == "MODEL_TIMEOUT" and attempt == policy.max_planning_rounds:
+                raise RunFailure(
+                    "MODEL_TIMEOUT", "Planner model request timed out", phase="planning",
+                    details={"planning_attempts": attempt},
+                ) from exc
             if exc.code in {"MODEL_RESPONSE_INVALID", "MODEL_RESPONSE_TRUNCATED"}:
                 message = "Return a complete valid response"
                 syntax = exc.details.get("json_syntax")
