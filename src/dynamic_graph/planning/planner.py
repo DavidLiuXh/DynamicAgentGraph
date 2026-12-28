@@ -71,6 +71,62 @@ def _inherit_tool_state_contracts(graph, diagnostics, snapshot, policy):
     return graph.model_copy(update={"state_fields": {**graph.state_fields, **updated}})
 
 
+def _restore_registered_optional_output_fields(graph, diagnostics, snapshot, policy):
+    """Only restore omitted optional fields from an exact whole-tool contract."""
+    errors = {(d.node_id, d.path) for d in diagnostics
+              if d.code == "TYPE_MISMATCH" and d.severity == "error"}
+    writes = defaultdict(int)
+    for node in graph.nodes:
+        for write in node.writes:
+            writes[write.field] += 1
+    updated = {}
+    for index, node in enumerate(graph.nodes):
+        if (
+            (node.id, f"/nodes/{index}/writes") not in errors
+            or node.kind != "tool"
+            or node.capability.key not in policy.allowed_tools
+        ):
+            continue
+        entry = snapshot.entries.get(node.capability.key)
+        if entry is None or entry.kind != "tool":
+            continue
+        for write in node.writes:
+            state = graph.state_fields.get(write.field)
+            if (
+                state is None or writes[write.field] != 1 or write.output_pointer != ""
+                or state.reducer.key != "builtin.replace@1.0.0" or state.reducer.config
+                or not isinstance(state.initial, LiteralBinding)
+            ):
+                continue
+            source = entry.output_schema
+            if not all(_only_optional_fields_omitted(schema.document(), source)
+                       for schema in (state.value_schema, state.update_schema)):
+                continue
+            try:
+                validate_value(source, state.initial.literal)
+                restored = SchemaSpec.model_validate(source)
+            except (SchemaError, ValidationError):
+                continue
+            updated[write.field] = state.model_copy(update={"value_schema": restored, "update_schema": restored})
+    if not updated:
+        return graph
+    return graph.model_copy(update={"state_fields": {**graph.state_fields, **updated}})
+
+
+def _only_optional_fields_omitted(declared, registered):
+    for schema in (declared, registered):
+        if (schema.get("type") != "object" or schema.get("additionalProperties") is not False
+                or set(schema) - {"type", "properties", "required", "additionalProperties"}):
+            return False
+    old, new = declared.get("properties", {}), registered.get("properties", {})
+    required = set(registered.get("required", []))
+    return (
+        old.keys() <= new.keys() and not (new.keys() - old.keys()) & required
+        and set(declared.get("required", [])) == required
+        and all(old[key] == new[key] for key in old)
+    )
+
+
 async def plan(goal, snapshot, policy, model, config, budget, recorder, semaphore):
     language = prompt_language(goal.objective)
     system, repair_template, schema, versions = resources(language)
@@ -192,6 +248,19 @@ async def plan(goal, snapshot, policy, model, config, budget, recorder, semaphor
                     previous = redact_sensitive(
                         {**payload, "graph": graph.document()}, config.sensitive_values,
                     )
+            restored_fields = []
+            if not report.valid and not sensitive:
+                restored = _restore_registered_optional_output_fields(
+                    graph, report.diagnostics, snapshot, policy,
+                )
+                if restored is not graph:
+                    trial = validate_graph(restored, goal, snapshot, policy)
+                    if trial.valid and not contains_sensitive(restored.document(), config.sensitive_values):
+                        restored_fields = [
+                            name for name, state in restored.state_fields.items()
+                            if state is not graph.state_fields[name]
+                        ]
+                        graph, report = restored, trial
             errors = [
                 d.model_dump(mode="json") for d in report.diagnostics if d.severity == "error"
             ]
@@ -208,6 +277,7 @@ async def plan(goal, snapshot, policy, model, config, budget, recorder, semaphor
                 {
                     "valid": not errors,
                     **({"inherited_state_contracts": inherited_fields} if inherited_fields else {}),
+                    **({"restored_optional_output_fields": restored_fields} if restored_fields else {}),
                     "diagnostics": [
                         d.model_dump(mode="json") for d in report.diagnostics if d.severity != "error"
                     ] + errors,

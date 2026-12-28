@@ -4,6 +4,10 @@
 
 负责人：本次 Codex 实施任务。首次验收时尚未建立 Git 仓库；2026-09-27 已创建私有 GitHub 仓库并提交。首次验收的代码 Hash 见 [历史审计报告](experiments/final-audit.json)。未采集净工程工时，原任务表的人日估算不视为实际工时。凭据仅保存在被忽略的本地 `.env`，权限 0600，未纳入发布包。用户已授权真实模型测试，无费用总上限；配额耗尽时停止开发并通知。
 
+## Registered optional output fields
+
+If an authorized tool's complete object is the sole writer of a replace state, the planner can restore optional fields omitted from that state's otherwise identical registered contract. It keeps node bindings, declared constraints, initial values, and permissions intact. A repair is accepted only after whole-graph and sensitive-literal validation; unsafe or ambiguous cases keep the normal retry path.
+
 ## 2026-10-04 变量长度搜索集合与规划结构修复
 
 中英文规划与修复提示词明确集合元素须由真实契约保证：maxItems/max_results仅为上限，完整搜索结果（包括空列表）传给后续节点，不通过固定下标、伪造minItems或占位URL绕过校验。工具Schema从能力目录原样保留；对象输出不能直接写入数组，多分支分别写入独立字段并等待全部汇总。明确节点与状态字段不能重名，按INVALID_BINDING、TYPE_MISMATCH、UNSAFE_PARALLEL_REDUCER和INVALID_STATE_FIELD修复实际数据流。资料整理根据已确认目标选择必要步骤，缺失证据在原交付中如实说明。prompt_version更新为1.1，实际内容仍由Hash记录；DSL、工具契约、校验器及三轮规划上限保持原定义。
