@@ -48,7 +48,7 @@ def default_output_schema():
         "properties": {
             "answer": {"type": "string"},
             "evidence": item({"source": {"type": "string"}, "text": {"type": "string"}}),
-            "limitations": item({"description": {"type": "string"}}),
+            "limitations": {"type": "array", "items": {"type": "string"}},
         },
         "required": ["answer", "evidence", "limitations"],
         "additionalProperties": False,

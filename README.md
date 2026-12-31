@@ -14,7 +14,7 @@ For example, “find documentation and return its sources” can use a search to
 
 ## How it works
 
-1. **Describe the goal.** `GoalSpec` carries the confirmed objective, inputs, success criteria, and expected output Schema.
+1. **Describe the goal.** `GoalSpec` carries the confirmed objective, inputs, success criteria, and expected output Schema. When no output schema is supplied, the default has `answer` (string), `evidence` (source/text objects), and `limitations` (strings). Explicit output schemas, including older description objects, are unchanged.
 2. **Expose capabilities.** Register tools and specify which ones the run may use through `ExecutionPolicy`.
 3. **Plan a graph.** The planner produces a structured `PlanningResponse` containing a finite directed acyclic graph (DAG), or reports a specific information or capability gap.
 4. **Validate and bind.** The library checks capability names and versions, I/O contracts, data sources, dependencies, state reducers, and resource limits. Invalid candidates receive validation feedback for a bounded repair attempt.

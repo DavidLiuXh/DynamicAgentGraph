@@ -154,7 +154,7 @@ run 前的类型错误、配置错误、能力注册错误抛本库异常。合�
 | input_schema | 受支持 Schema | inputs 的显式结构，保证引用分析可进行 |
 | output_schema | 受支持 Schema | 最终 outputs 的交付格式，不是业务验收程序 |
 
-output_schema 可省略时使用固定默认结构：answer 为字符串，evidence 为对象数组，limitations 为对象数组，三项必须存在。调用方有结构化验收需求时应提供精确 Schema；库不得自行降低 required、修改字段类型以迁就模型结果。
+output_schema 可省略时使用固定默认结构：answer 为字符串，evidence 为对象数组，limitations 为字符串数组，三项必须存在。已有显式 Schema（包括旧版 description 对象数组）及历史执行图按原契约校验，不自动改写。调用方有结构化验收需求时应提供精确 Schema；库不得自行降低 required、修改字段类型以迁就模型结果。
 
 缺少 input_schema 时，只对已有 JSON 值生成保守结构：对象键为已提供键；非空数组仅接受可统一的同类元素；空数组、全 null 值或异构集合无法确定类型时返回 INPUT_SCHEMA_REQUIRED。正式业务建议显式提供，避免不同输入样本推断出不同接口。
 
@@ -823,7 +823,7 @@ input_schema和output_schema中的结构性约束与success_criteria原文分开
 
 | 决策 | 实际实现及依据 |
 | --- | --- |
-| 公共默认输出 | answer为string；evidence条目必须有source/text两个string；limitations条目必须有description string；对象均拒绝额外属性。Schema可由调用方显式替换 |
+| 公共默认输出 | answer为string；evidence条目必须有source/text两个string；limitations条目为string；对象均拒绝额外属性。Schema可由调用方显式替换，旧版显式对象数组继续有效 |
 | Schema与Pointer | 深度上限8，单份Schema展开遍历上限4096节点，全部$defs（含未使用项）检查非递归局部引用；Pointer既检查实际输入存在，也要求Schema保证路径存在；初始literal且无生产者不能作为已产生输入或交付物 |
 | 元Schema导出 | schemas目录提供三份JSON；跨字段约束、类型包含及有限展开仍由Python Validator实施，导出Schema本身不是完整执行许可 |
 | 注册快照 | 冻结可序列化Schema/元数据，保持原handler及initial_validator绑定；不复制外部连接、锁或服务对象。core.*、builtin.*保留 |
