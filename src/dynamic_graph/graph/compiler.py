@@ -13,6 +13,8 @@ from .validation import binding_value
 class CompiledGraph:
     graph: object
     summary: dict
+    node_calls: dict
+    finalize: object
 
 
 def compile_graph(spec, goal, snapshot, report, runtime=None):
@@ -24,8 +26,9 @@ def compile_graph(spec, goal, snapshot, report, runtime=None):
         )
     builder = StateGraph(build_state(report))
     nodes = {n.id: n for n in spec.nodes}
+    node_calls = {name: build_node(nodes[name], runtime) for name in report.order}
     for name in report.order:
-        builder.add_node(name, build_node(nodes[name], runtime))
+        builder.add_node(name, node_calls[name])
     for name in report.order:
         predecessors = sorted(nodes[name].depends_on)
         builder.add_edge(
@@ -77,4 +80,4 @@ def compile_graph(spec, goal, snapshot, report, runtime=None):
         "finalize_predecessors": leaves,
         "snapshot_hash": snapshot.snapshot_hash,
     }
-    return CompiledGraph(builder.compile(), summary)
+    return CompiledGraph(builder.compile(), summary, node_calls, finalize)

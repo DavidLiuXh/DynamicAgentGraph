@@ -523,7 +523,7 @@ FakeModelClient实现同一generate()签名，按预设脚本返回结构化payl
 
 ### 19. 执行、状态提交、重试与取消
 
-执行控制由LangGraph负责；本库不另建任务就绪队列。LangGraph采用super-step，节点完成不等于更新立刻对其他节点可见，因此本库不承诺逐项无屏障流水线。[LangGraph运行时说明](https://docs.langchain.com/oss/python/langgraph/pregel)
+原始执行控制由LangGraph负责，其super-step使节点完成后仍需等待阶段提交。后续增加经过安全资格检查的依赖就绪路径：独立单写入、内置replace、状态大小单调、只读幂等可重入能力、剩余调用预算充足且全部输出由唯一末端节点产生时，已验证节点更新可以原子提交并立即推进依赖；其他图仍使用原LangGraph路径。[LangGraph运行时说明](https://docs.langchain.com/oss/python/langgraph/pregel)
 
 首版采用fail-fast：关键节点最终失败后终止图，不进行best-effort自动跳过；已开始的并行工作可能完成、取消或状态不明，必须记录。并行步骤中的某节点失败时，另一个节点返回过的数据不能直接声称已经提交到Graph State。返回时区分：
 
@@ -531,7 +531,7 @@ FakeModelClient实现同一generate()签名，按预设脚本返回结构化payl
 - partial_artifacts：执行器曾产出但未确认提交或未形成完整交付的产物，标注commit_state。
 - node_records：每个节点的尝试、返回、提交或未知状态。
 
-使用LangGraph状态流的已确认快照追踪提交，包装器的returned事件只表示函数返回。未知时宁可标注unknown，不从返回时间猜测提交。官方描述了super-step失败与状态更新的关系；兼容版本仍需通过T01/T08试验。[LangGraph异常处理说明](https://docs.langchain.com/oss/python/langgraph/use-graph-api)
+使用执行状态流的已确认快照追踪提交（LangGraph阶段提交或依赖就绪节点提交），包装器的returned事件只表示函数返回。未知时宁可标注unknown，不从返回时间猜测提交。官方描述了super-step失败与状态更新的关系；兼容版本仍需通过T01/T08试验。[LangGraph异常处理说明](https://docs.langchain.com/oss/python/langgraph/use-graph-api)
 
 重试唯一所有者为本库Node Adapter的有限尝试逻辑，首版关闭或设为1的SDK/LangGraph重复重试层，避免次数相乘；图级规划修复单独计数。此逻辑只包裹调用，不接管调度。退避带有上限并可取消，所有尝试共享run/node截止时间和总预算。
 

@@ -128,6 +128,8 @@ class EngineConfig:
     sensitive_values: tuple[str, ...] = ()  # Restricted both in execution and records.
     redactor: Callable[[JsonValue], JsonValue] | None = None  # Records/public result only.
 
+    dependency_ready_scheduling: bool = True  # Falls back when independence is unproven.
+
     def __post_init__(self):
         if (
             self.max_parallelism < 1

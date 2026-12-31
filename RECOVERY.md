@@ -4,7 +4,7 @@ On POSIX, pass a synchronous `on_run_started(run_id)` callback to `run` or `run_
 
 Use `await engine.resume(run_id=run_id, policy=current_policy)` to recover the same run. A run lock excludes concurrent recovery. The engine revalidates the saved graph against the current capability registry and the intersection of the original and current permissions. Capability snapshot changes block recovery. Limits can be tightened, and previously dispatched calls and node attempts still count. Active time is sampled each second and at durable execution boundaries. Downtime is excluded. Abrupt exit can leave an unsampled interval since the last saved time.
 
-The engine commits checkpoints after complete LangGraph supersteps. Committed nodes reuse their saved outputs. Interrupted read-only and model calls may run again under the remaining budget. A side-effecting dispatch is durably marked before the handler is called. Recovery raises `RESUME_SIDE_EFFECT_UNCERTAIN` if any such dispatch lacks a committed result. This includes tools marked idempotent. This version has no automatic reconciliation for those operations.
+The engine commits checkpoints after complete LangGraph supersteps, or after validated atomic node updates in the dependency-ready path. The latter is selected only for independently replaceable state and read-only, idempotent, reentrant capabilities with sufficient remaining budgets and one final delivery node. The same checkpoint format supports either execution mode; mode selection is recorded in `scheduling.json`. Committed nodes reuse their saved outputs. Interrupted read-only and model calls may run again under the remaining budget. A side-effecting dispatch is durably marked before the handler is called. Recovery raises `RESUME_SIDE_EFFECT_UNCERTAIN` if any such dispatch lacks a committed result. This includes tools marked idempotent. This version has no automatic reconciliation for those operations.
 
 Private checkpoint files retain validated execution values in the protected run directory, separate from redacted public run records. Restricted values fail checkpoint writes. Keep the run directory available for recovery. Existing runs created without the callback retain the normal recording behavior. Recovery preflight failures raise `RunFailure` and leave the checkpoint available for inspection or another authorized attempt.
 
@@ -23,7 +23,7 @@ Returning a dictionary requests approval. The dictionary must contain only
 JSON-safe display and correlation metadata.
 
 After a request, the engine stops dispatching new calls and lets in-flight
-siblings reach the superstep boundary. It returns `AWAITING_APPROVAL` with one
+read-only siblings settle (or fail) before committing their validated results; in the superstep path the existing wave boundary is preserved. It returns `AWAITING_APPROVAL` with one
 entry in `approval_requests` and keeps the checkpoint resumable. A paused
 attempt has not consumed a call. The caller owns approval persistence, identity,
 scope and one-time-use rules. It resumes the same run with a callback that

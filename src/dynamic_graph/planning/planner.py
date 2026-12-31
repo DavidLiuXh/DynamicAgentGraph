@@ -14,6 +14,7 @@ from ..graph.schemas import (
     canonical,
     compatible,
     pointer_schema,
+    schema_validation_scope,
     validate_value,
 )
 from ..graph.spec import LiteralBinding
@@ -128,6 +129,13 @@ def _only_optional_fields_omitted(declared, registered):
 
 
 async def plan(goal, snapshot, policy, model, config, budget, recorder, semaphore):
+    # The adapter's contract normalization, graph validation and deterministic
+    # repairs share exact schema proofs for this planning operation only.
+    with schema_validation_scope():
+        return await _plan(goal, snapshot, policy, model, config, budget, recorder, semaphore)
+
+
+async def _plan(goal, snapshot, policy, model, config, budget, recorder, semaphore):
     language = prompt_language(goal.objective)
     system, repair_template, schema, versions = resources(language)
     initial_instruction = (
