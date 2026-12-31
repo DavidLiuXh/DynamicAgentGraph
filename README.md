@@ -274,3 +274,25 @@ The same flow accepts other webpage URLs and extraction requests: fetch → LLM 
 Graphs are finite DAGs with typed state and explicit dependencies. Current execution is in-process with local JSON records. Runtime graph changes, loops, resume, automatic model switching, generated Python code, external transaction guarantees, and rollback are outside the current scope. Model/tool call counts, concurrency, and time limits are enforced; strict total monetary and Token budgets are not yet supported.
 
 No Agent Server, Studio, database, or LangSmith service is required to run the library. See the [roadmap](FUTURE_ROADMAP.md) for later work.
+
+### Dependency-ready scheduling
+
+Eligible graphs can advance each branch as soon as its explicit predecessors
+are validated and committed (durably when recovery is enabled). The engine retains the LangGraph superstep executor for
+side effects, shared/custom reducers, non-reentrant/non-idempotent capabilities,
+unproven state-size monotonicity, tight call budgets or partial delivery outputs.
+The fast path reuses the same bound node adapters, schema validation,
+approval gate, timeouts, retry limits, concurrency semaphores, output validation
+and checkpoint format. It never reruns a graph in another mode after a failure.
+Earlier committed read-only work remains recoverable; an independent downstream
+call may begin before an unrelated branch fails, but cannot produce a partial
+final answer. Set `EngineConfig(dependency_ready_scheduling=False)` to retain
+superstep execution for all graphs. Inspect `scheduling.json` for selection and reason.
+
+### Local schema proof reuse
+
+Planning and graph validation share a bounded, operation-local cache of successful
+schema checks, keyed by the exact canonical JSON schema and depth limit. Strict DSL
+parsing and every value check still run. Invalid schemas are never cached, schema
+expansion returns independent values, and the cache is released after the operation.
+No model prompt, requirement, permission, retry, or persisted graph is changed.

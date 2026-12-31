@@ -15,6 +15,7 @@ from .schemas import (
     expand,
     pointer_schema,
     resolve,
+    schema_validation_scope,
     size_bound_differences,
     validate_schema,
     validate_value,
@@ -45,6 +46,7 @@ def binding_value(binding, inputs, state):
     return deepcopy(resolve(root, binding.pointer))
 
 
+@schema_validation_scope()
 def validate_graph(spec, goal, snapshot, policy):
     report = ValidationReport()
     nodes = {node.id: node for node in spec.nodes}

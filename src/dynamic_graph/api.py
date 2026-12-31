@@ -1,4 +1,4 @@
-"""Run lifecycle and LangGraph coordination, without a second graph scheduler."""
+"""Run lifecycle and guarded graph execution."""
 
 import asyncio
 import copy
@@ -24,6 +24,7 @@ from .execution.errors import RunFailure
 from .execution.privacy import contains_sensitive
 from .graph.compiler import compile_graph
 from .graph.nodes import Runtime
+from .graph.ready import scheduling_mode, stream_ready
 from .graph.schemas import canonical, validate_value
 from .graph.state import initial_state, unwrap
 from .graph.validation import binding_value, validate_graph
@@ -143,7 +144,7 @@ class DynamicGraphEngine:
 
 
 class _Run:
-    """Own one run's lifecycle and committed state; scheduling stays in LangGraph."""
+    """Own one run's lifecycle and committed state across execution modes."""
 
     def __init__(self, engine, goal, policy, cancellation_token, *, resources=None,
                  on_run_started=None, checkpoint=None, tool_approval=None):
@@ -375,13 +376,16 @@ class _Run:
             self.budget.before_dispatch = self._before_dispatch
         # Do not enable LangGraph's eager semaphore gate: cancellation leaks queued
         # coroutine objects in 1.2.11. Adapter semaphores cap actual active handlers.
-        async with aclosing(
-            compiled.graph.astream(
-                seed,
-                {"recursion_limit": 2 * self.policy.max_nodes + 4},
-                stream_mode="values",
-            )
-        ) as stream:
+        mode, reason = scheduling_mode(self.spec, self.runtime, self.state)
+        self.recorder.manifest["scheduler"] = {"mode": mode, "reason": reason}
+        self.recorder.write("scheduling.json", self.recorder.manifest["scheduler"])
+        self.recorder.event("scheduler_selected", payload_ref="scheduling.json")
+        source = (stream_ready(
+            self.spec, self.runtime, seed, compiled.node_calls, compiled.finalize,
+        ) if mode == "dependency_ready" else compiled.graph.astream(
+            seed, {"recursion_limit": 2 * self.policy.max_nodes + 4}, stream_mode="values",
+        ))
+        async with aclosing(source) as stream:
             async for snapshot_state in stream:
                 self.budget.check()
                 values = unwrap(snapshot_state)
@@ -402,7 +406,7 @@ class _Run:
                     self._commit_checkpoint()
                 for node_id in newly_committed:
                     self.recorder.event("state_committed", node_id=node_id)
-                if self.runtime.approval_request is not None:
+                if self.runtime.approval_request is not None and mode == "superstep":
                     break
         if self.runtime.approval_request is not None:
             self.result.execution_status = "AWAITING_APPROVAL"

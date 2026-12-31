@@ -6,6 +6,8 @@ import copy
 import json
 import math
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Literal
 
 from jsonschema import Draft202012Validator
@@ -95,10 +97,46 @@ def resolve(value, pointer):
     return value
 
 
+# Cache only successful schema proofs, within the current planning/validation
+# operation. No value validation is cached; no schema or private input persists
+# globally. Strict Pydantic parsing and canonical JSON checks still run on hits.
+_SCHEMA_VALIDATIONS = ContextVar("schema_validation_cache", default=None)
+_SCHEMA_CACHE_ENTRIES = 256
+_SCHEMA_CACHE_BYTES = 2 * 1024 * 1024
+
+
+@contextmanager
+def schema_validation_scope():
+    """Share successful identical-schema proofs across nested local operations."""
+    current = _SCHEMA_VALIDATIONS.get()
+    if current is not None and current["active"]:
+        yield
+        return
+    cache = {"keys": set(), "bytes": 0, "active": True}
+    token = _SCHEMA_VALIDATIONS.set(cache)
+    try:
+        yield
+    finally:
+        # Child tasks can inherit a ContextVar by reference. Clear the actual
+        # cache too, so an outliving child cannot retain this run's proof keys.
+        cache["active"] = False
+        cache["keys"].clear()
+        cache["bytes"] = 0
+        _SCHEMA_VALIDATIONS.reset(token)
+
+
 def validate_schema(schema, max_depth=8):
     document = schema.document() if isinstance(schema, SchemaSpec) else schema
     SchemaSpec.model_validate(document)
-    canonical(document)
+    encoded = canonical(document)
+    cache = _SCHEMA_VALIDATIONS.get()
+    key = (
+        (max_depth, encoded)
+        if cache is not None and cache["active"] and type(max_depth) is int
+        else None
+    )
+    if key is not None and key in cache["keys"]:
+        return document
     Draft202012Validator.check_schema(document)
 
     visited = 0
@@ -170,6 +208,14 @@ def validate_schema(schema, max_depth=8):
             walk(child, depth + 1, stack)
 
     walk(document, 0, set())
+    if (
+        key is not None
+        and cache["active"]
+        and len(cache["keys"]) < _SCHEMA_CACHE_ENTRIES
+        and cache["bytes"] + len(encoded) <= _SCHEMA_CACHE_BYTES
+    ):
+        cache["keys"].add(key)
+        cache["bytes"] += len(encoded)
     return document
 
 
