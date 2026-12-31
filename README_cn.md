@@ -14,7 +14,7 @@ DynamicAgentGraph 希望让这一步规划可以在不同业务系统中复用�
 
 ## 它如何解决这个问题？
 
-1. **描述目标。** `GoalSpec` 包含已确认的目标、输入、成功标准和期望输出 Schema。
+1. **描述目标。** `GoalSpec` 包含已确认的目标、输入、成功标准和期望输出 Schema。 未指定输出 Schema 时，默认包含 `answer`（字符串）、`evidence`（source/text 对象数组）、`limitations`（字符串数组）。显式指定的 Schema 保持不变，包括旧版 description 对象数组。
 2. **提供能力。** 注册工具，并通过 `ExecutionPolicy` 指定本次运行可以使用哪些能力。
 3. **规划任务图。** 规划器生成结构化 `PlanningResponse`，返回有限有向无环图（DAG），或说明具体的信息、能力缺口。
 4. **验证与绑定。** 程序检查能力名称与版本、I/O 契约、数据来源、依赖、状态 reducer 和资源限制。候选图不合法时，将校验错误反馈给模型，进行有限次数修复。
